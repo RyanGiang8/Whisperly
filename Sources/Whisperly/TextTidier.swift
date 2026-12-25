@@ -26,7 +26,7 @@ enum TextTidier {
                     capitalizeNext = true
                 } else if let mark = token.last, ".?!".contains(mark) {
                     out[out.count - 1] = trimmingComma(out[out.count - 1]) + String(mark)
-                } else if token.hasSuffix(","), !isGreeting(out) {
+                } else if token.hasSuffix(","), !isGreeting(out), !isListing(out) {
                     out[out.count - 1] = trimmingComma(out[out.count - 1])
                 }
                 continue
@@ -116,6 +116,7 @@ enum TextTidier {
             signOff = formatSignOff(bye)
         }
 
+        if !greeting.isEmpty { body = splitRunOns(body) }
         let blocks = body.components(separatedBy: "\n\n").map(trimmed).filter { !$0.isEmpty }
         let isLong = !greeting.isEmpty || count >= 5
         let laidOut = blocks.map { $0.contains("\n") ? $0 : paragraphs($0, split: isLong) }
@@ -177,9 +178,10 @@ enum TextTidier {
                 i = steps.range.upperBound
                 continue
             }
-            if let list = inlineList(all[i]) {
+            if let list = inlineList(all[i]) ?? spokenList(all[i]) {
+                if let before = list.before { current.append(before) }
                 flush()
-                blocks.append(list)
+                blocks.append(list.text)
                 i += 1
                 continue
             }
@@ -226,7 +228,7 @@ enum TextTidier {
     }
 
     /// "Shopping list: milk, eggs, and bread." becomes bullets.
-    private static func inlineList(_ sentence: String) -> String? {
+    private static func inlineList(_ sentence: String) -> (before: String?, text: String)? {
         var intro = "", rest = ""
         if let colon = sentence.range(of: ": ") {
             intro = String(sentence[..<colon.lowerBound])
@@ -245,7 +247,80 @@ enum TextTidier {
             .map(trimmed).filter { !$0.isEmpty }
         guard rest.contains(", "), items.count >= 3,
               items.allSatisfy({ $0.split(separator: " ").count <= 6 }) else { return nil }
-        return intro + ":\n" + items.map { "• " + listItem($0) }.joined(separator: "\n")
+        return (nil, bullets(intro, items))
+    }
+
+    private static func bullets(_ intro: String, _ items: [String]) -> String {
+        intro + ":\n" + items.map { "• " + listItem($0) }.joined(separator: "\n")
+    }
+
+    /// "…and a few key talking points would be metrics, retention, as well as
+    /// budget." becomes bullets under "A few key talking points would be:".
+    /// Needs a word that announces a list, so "the walls are red, white, and
+    /// blue" stays a sentence.
+    private static func spokenList(_ sentence: String) -> (before: String?, text: String)? {
+        let announces = #"(?:points|topics|items|things|priorities|goals|updates|tasks|steps|questions|highlights|reminders|options|reasons|deliverables|ingredients|supplies|areas|changes|issues|requests)"#
+        guard !sentence.hasSuffix("?"),
+              let lead = first(sentence, "(?i)^[^,]*?\\b" + announces + #"\b[^,]{0,60}?\b(?:is|are|were|would be|will be|include|includes|including)[,:]?\s+(?=[^,]+,)"#)
+        else { return nil }
+        // A pause after "Q4" isn't a new item: "Q4, metrics" is "Q4 metrics".
+        let rest = replace(String(sentence.dropFirst(lead.count)), #"\b(Q[1-4]), (?!and\b|or\b|as well\b|Q[1-4]\b)"#) { $0[1] + " " }
+        var parts = rest.components(separatedBy: ", ").map(trimmed)
+        let joiner = #"(?i)^(?:and also|and then|and|or|as well as|plus|also)\s+"#
+        guard let tail = parts.last else { return nil }
+        if first(tail, joiner) == nil {
+            // "a, b and c": the last two share a comma.
+            guard let and = tail.range(of: #"\s+(?:and|or|as well as)\s+"#, options: .regularExpression) else { return nil }
+            parts.removeLast()
+            parts += [String(tail[..<and.lowerBound]), String(tail[and.upperBound...])]
+        }
+        let items = parts.map { trimmed(replace($0, joiner) { _ in "" }) }.filter { !$0.isEmpty }
+        guard items.count >= 3, items.allSatisfy({ $0.split(separator: " ").count <= 10 }) else { return nil }
+
+        // The list gets a sentence of its own when it was tacked onto another.
+        var before: String?
+        var intro = trimmed(lead).trimmingCharacters(in: CharacterSet(charactersIn: ",:"))
+        if let own = intro.range(of: #"(?i),?\s+(?:and|so|but)\s+(?=(?:a few|a couple|some|several|the|our|my|your|these|here are|there are)\b(?!.*\b(?:and|so|but)\s+(?:a few|a couple|some|several|the|our|my|your|these|here are|there are)\b))"#, options: .regularExpression) {
+            let left = String(intro[..<own.lowerBound])
+            if left.split(separator: " ").count >= 6, hasVerb(left) {
+                before = left + "."
+                intro = capitalized(String(intro[own.upperBound...]))
+            }
+        }
+        return (before, bullets(intro, items.map { $0.hasSuffix(".") ? String($0.dropLast()) : $0 }))
+    }
+
+    /// Long spoken sentences chained with "and": "…this week's proposal and we
+    /// will be presenting…" becomes two. Only where both halves stand alone.
+    private static func splitRunOns(_ text: String) -> String {
+        text.components(separatedBy: "\n").map { line in
+            guard !line.hasPrefix("• ") else { return line }
+            return sentences(line).flatMap(splitRunOn).joined(separator: " ")
+        }.joined(separator: "\n")
+    }
+
+    private static func splitRunOn(_ sentence: String) -> [String] {
+        guard sentence.split(separator: " ").count >= 24, !sentence.hasSuffix("?"),
+              let regex = try? NSRegularExpression(pattern: #",?\s+and\s+(?:then\s+)?(?=(?:I|we|you|they|he|she|it|there)(?:['’](?:m|ll|re|ve|d|s))?\s)"#)
+        else { return [sentence] }
+        let source = sentence as NSString
+        for match in regex.matches(in: sentence, range: NSRange(location: 0, length: source.length)) {
+            let left = source.substring(to: match.range.location)
+            let right = source.substring(from: match.range.location + match.range.length)
+            // "Make sure that A and we…", "if A and we…": the halves belong together.
+            let tied = first(left, #"(?i)\b(?:that|if|when|whenever|once|until|unless|while|because|since|whether|make sure|ensure|between|both|hope|think|know|believe)\b"#) != nil
+            guard !tied, left.split(separator: " ").count >= 6, right.split(separator: " ").count >= 6,
+                  hasVerb(left), hasVerb(right) else { continue }
+            return [left + "."] + splitRunOn(capitalized(right))
+        }
+        return [sentence]
+    }
+
+    private static func hasVerb(_ text: String) -> Bool {
+        let tagger = NLTagger(tagSchemes: [.lexicalClass])
+        tagger.string = text
+        return tagger.tags(in: text.startIndex..<text.endIndex, unit: .word, scheme: .lexicalClass,
+                           options: [.omitWhitespace, .omitPunctuation]).contains { $0.0 == .verb }
     }
 
     private static func formatSignOff(_ text: String) -> String {
@@ -283,7 +358,15 @@ enum TextTidier {
     }
     /// "Hi Sarah," keeps its comma even when an "um" follows it.
     private static func isGreeting(_ words: [String]) -> Bool {
-        words.count <= 4 && ["hi", "hey", "hello", "dear", "good"].contains(key(words[0]))
+        words.count <= 4 && !words.dropLast().contains { $0.hasSuffix(",") } && ["hi", "hey", "hello", "dear", "good"].contains(key(words[0]))
+    }
+    /// "metrics, hiring, uh, the budget": that last comma separates items.
+    private static func isListing(_ words: [String]) -> Bool {
+        for i in words.indices.dropLast().suffix(4).reversed() {
+            if endsSentence(words[i]) { return false }
+            if words[i].hasSuffix(",") { return !isGreeting(Array(words[...i])) && !["so", "well", "okay", "ok", "also"].contains(key(words[i])) }
+        }
+        return false
     }
     static func endsSentence(_ word: String) -> Bool { word.last.map { ".?!".contains($0) } ?? false }
     private static func trimmingComma(_ word: String) -> String { word.hasSuffix(",") ? String(word.dropLast()) : word }

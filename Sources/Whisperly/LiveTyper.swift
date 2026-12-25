@@ -21,16 +21,25 @@ final class LiveTyper {
     private enum Spot { case fresh, afterSentence, midSentence }
     private var spot = Spot.fresh
     private var lastFinish: (app: pid_t?, time: Date, text: String)?
+    /// The text field being typed into and where the cursor started, when the
+    /// app shares that. Lets us check what's really on screen at the end.
+    private var field: AXUIElement?
+    private var start: Int?
+    /// The Fn (Globe) key can send ordinary key presses of its own.
+    private nonisolated static let fnKeys: Set<Int64> = [63, 179]
 
     func begin() {
         typed = ""
         canRevise = true
         targetApp = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        field = Self.focusedField()
+        start = field.flatMap(Self.selection).map(\.location)
         spot = findSpot()
         monitor = NSEvent.addGlobalMonitorForEvents(
             matching: [.leftMouseDown, .rightMouseDown, .keyDown]
         ) { [weak self] event in
-            guard event.cgEvent?.getIntegerValueField(.eventSourceUserData) != Self.tag else { return }
+            guard let cg = event.cgEvent, cg.getIntegerValueField(.eventSourceUserData) != Self.tag else { return }
+            if event.type == .keyDown, Self.fnKeys.contains(cg.getIntegerValueField(.keyboardEventKeycode)) { return }
             MainActor.assumeIsolated { self?.canRevise = false }
         }
     }
@@ -38,6 +47,7 @@ final class LiveTyper {
     func end() {
         if let monitor { NSEvent.removeMonitor(monitor) }
         monitor = nil
+        field = nil
         if !typed.isEmpty { lastFinish = (targetApp, Date(), typed) }
     }
 
@@ -57,7 +67,10 @@ final class LiveTyper {
             guard let before, !before.isWhitespace, !"([{\"'“‘/@#$".contains(before) else { return .fresh }
             return ".?!:;)”\"".contains(before) ? .afterSentence : .midSentence
         }
-        if let before = Self.characterBeforeCursor() { return judge(before) }
+        if let field, let start {
+            if start == 0 { return .fresh }
+            if let before = Self.string(in: field, CFRange(location: start - 1, length: 1))?.first { return judge(before) }
+        }
         // The app doesn't say what's before the cursor. If you've done nothing
         // since the last dictation, the cursor is still at the end of it.
         guard let last = lastFinish, last.app == targetApp else { return .fresh }
@@ -68,8 +81,9 @@ final class LiveTyper {
         return acted ? .fresh : judge(last.text.last)
     }
 
-    /// `.some(nil)` means the cursor is at the very start; `nil` means unknown.
-    private static func characterBeforeCursor() -> Character?? {
+    // MARK: - Reading the text field
+
+    private static func focusedField() -> AXUIElement? {
         let system = AXUIElementCreateSystemWide()
         AXUIElementSetMessagingTimeout(system, 0.25)
         var focused: CFTypeRef?
@@ -77,19 +91,60 @@ final class LiveTyper {
               let focused, CFGetTypeID(focused) == AXUIElementGetTypeID() else { return nil }
         let element = focused as! AXUIElement
         AXUIElementSetMessagingTimeout(element, 0.25)
+        return element
+    }
+
+    private static func selection(_ element: AXUIElement) -> CFRange? {
         var value: CFTypeRef?
         var range = CFRange()
         guard AXUIElementCopyAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, &value) == .success,
               let value, CFGetTypeID(value) == AXValueGetTypeID(),
               AXValueGetValue(value as! AXValue, .cfRange, &range) else { return nil }
-        guard range.location > 0 else { return .some(nil) }
-        var previous = CFRange(location: range.location - 1, length: 1)
+        return range
+    }
+
+    private static func string(in element: AXUIElement, _ range: CFRange) -> String? {
+        var range = range
         var text: CFTypeRef?
-        guard let parameter = AXValueCreate(.cfRange, &previous),
+        guard let parameter = AXValueCreate(.cfRange, &range),
               AXUIElementCopyParameterizedAttributeValue(element, kAXStringForRangeParameterizedAttribute as CFString,
-                                                         parameter, &text) == .success,
-              let character = (text as? String)?.first else { return nil }
-        return .some(character)
+                                                         parameter, &text) == .success else { return nil }
+        return text as? String
+    }
+
+    private static func select(_ range: CFRange, in element: AXUIElement) -> Bool {
+        var range = range
+        guard let value = AXValueCreate(.cfRange, &range) else { return false }
+        return AXUIElementSetAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, value) == .success
+    }
+
+    /// What this dictation looks like on screen, from where it started to the
+    /// cursor. `nil` if the app doesn't say.
+    private func shown() -> String? {
+        guard let field, let start, let now = Self.focusedField(), CFEqual(now, field),
+              let cursor = Self.selection(field), cursor.length == 0,
+              cursor.location >= start, cursor.location - start < 20_000 else { return nil }
+        return cursor.location == start ? "" : Self.string(in: field, CFRange(location: start, length: cursor.location - start))
+    }
+
+    /// Apps swap in curly quotes and the like as you type.
+    private static func plain(_ text: String) -> String {
+        var out = text
+        for (fancy, simple) in [("’", "'"), ("‘", "'"), ("“", "\""), ("”", "\""), ("\u{00A0}", " "), ("…", "...")] {
+            out = out.replacingOccurrences(of: fancy, with: simple)
+        }
+        return out
+    }
+
+    /// Is `screen` our typed text, give or take a word the app dropped or
+    /// autocorrected? Strict about the end, so text you added is never lost.
+    private static func matches(_ screen: String, _ typed: String) -> Bool {
+        let a = plain(screen), b = plain(typed)
+        if a == b { return true }
+        guard a.count <= b.count + 3, a.suffix(6) == b.suffix(6) else { return false }
+        let words = b.split(separator: " ")
+        let seen = Set(a.split(separator: " "))
+        return Double(words.filter(seen.contains).count) >= Double(words.count) * 0.8
     }
 
     /// Still in the app where dictation started?
@@ -113,30 +168,63 @@ final class LiveTyper {
         return true
     }
 
-    /// Like `update`, but for text with line breaks. Those are pasted, since
-    /// pressing Return would send the message in most chat apps.
-    @discardableResult
-    func replace(with newText: String) -> Bool {
+    /// The last step: swap what was typed live for the finished text. Checks
+    /// the screen first, so a stray key press or a word the app dropped can't
+    /// stop it. Text with line breaks is pasted, since pressing Return would
+    /// send the message in most chat apps.
+    func finish(with newText: String) async -> Bool {
         let text = fitted(newText)
+        await withCheckedContinuation { done in Self.queue.async { done.resume() } }
+
+        // Give the app a moment to show the last few letters.
+        var screen: String?
+        for _ in 0..<12 {
+            screen = shown()
+            guard let now = screen, !Self.matches(now, typed) || Self.plain(now) != Self.plain(typed) else { break }
+            try? await Task.sleep(for: .milliseconds(40))
+        }
         guard isOnTarget else { return false }
-        var shared = typed.commonPrefix(with: text, options: .literal)
+        let verified = screen.map { Self.matches($0, typed) } ?? false
+        guard verified || canRevise || typed.isEmpty else { return false }
+
+        let current = verified ? screen! : typed
+        guard Self.plain(current) != Self.plain(text) else { typed = text; return true }
+        var shared = current.commonPrefix(with: text, options: .literal)
+        let breaks = text.contains("\n")
         // Paste from the start of a word: some apps drop leading blank lines.
-        if shared.count < text.count {
+        if breaks, shared.count < text.count {
             shared = shared.lastIndex(where: \.isWhitespace).map { String(shared[...$0]) } ?? ""
         }
-        let deletions = typed.count - shared.count
-        guard deletions == 0 || canRevise else { return false }
+        let old = String(current.dropFirst(shared.count))
         let addition = String(text.dropFirst(shared.count))
         typed = text
-        Self.queue.async {
-            Self.send(deletions: deletions, insert: "")
-            guard !addition.isEmpty else { return }
-            DispatchQueue.main.async {
-                // Give the app time to work through the deletions first.
-                Paster.paste(addition, restoreAfter: 0.6 + Double(deletions) * 0.003)
-            }
+
+        // Select the old text and replace it in one go where the app allows
+        // it; otherwise delete backwards.
+        let selected = verified && !old.isEmpty && !addition.isEmpty && selectTail(old)
+        let deletions = selected ? 0 : old.count
+        if !breaks {
+            Self.queue.async { Self.send(deletions: deletions, insert: addition) }
+            return true
         }
+        await withCheckedContinuation { done in
+            Self.queue.async { Self.send(deletions: deletions, insert: ""); done.resume() }
+        }
+        if !addition.isEmpty { Paster.paste(addition, restoreAfter: 0.6 + Double(deletions) * 0.003) }
         return true
+    }
+
+    /// Selects `tail`, the text just before the cursor. Puts the cursor back
+    /// if the app selected anything else.
+    private func selectTail(_ tail: String) -> Bool {
+        guard let field, let cursor = Self.selection(field), cursor.length == 0 else { return false }
+        let length = tail.utf16.count
+        guard cursor.location >= length,
+              Self.select(CFRange(location: cursor.location - length, length: length), in: field) else { return false }
+        if let now = Self.selection(field), now.length == length, now.location == cursor.location - length,
+           Self.string(in: field, now) == tail { return true }
+        _ = Self.select(cursor, in: field)
+        return false
     }
 
     /// In a terminal a line break runs the command, so text stays on one line.

@@ -216,7 +216,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 if self.tidiesText {
                     text = self.typer.allowsLineBreaks ? TextTidier.tidy(text) : TextTidier.clean(text)
                 }
-                self.deliver(text, typing: typing)
+                await self.deliver(text, typing: typing)
             } catch {
                 self.setStatus("Transcribe failed: \(error.localizedDescription)", symbol: "xmark.circle")
             }
@@ -225,7 +225,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// Put the final text at the cursor, finishing or correcting whatever
     /// was typed live.
-    private func deliver(_ text: String, typing: Bool) {
+    private func deliver(_ text: String, typing: Bool) async {
         let ready = "Ready — hold Fn to dictate"
         guard !text.isEmpty || !typer.typed.isEmpty else {
             setStatus(ready, symbol: "mic")
@@ -243,7 +243,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         } else if !typing || (typer.typed.isEmpty && !typer.isOnTarget) {
             Paster.paste(typer.isOnTarget ? typer.fitted(text) : text)
             setStatus(ready, symbol: "mic")
-        } else if text.contains("\n") ? typer.replace(with: text) : typer.update(to: text) {
+        } else if await typer.finish(with: text) {
             setStatus(ready, symbol: "mic")
         } else {
             // You clicked or switched apps mid-sentence, so fixing the typed

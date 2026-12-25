@@ -25,7 +25,7 @@ Whisperly is a small menu bar app that turns your voice into text in any app: em
 - **Fully on-device.** Transcription runs locally with Whisper via WhisperKit. No cloud, no API keys, works offline after the first model download.
 - **Types while you talk.** Words are typed at your cursor a second or two behind your voice, and the final pass fixes anything it misheard.
 - **Tidies up as it goes.** Drops "um", "uh" and stutters, then adds paragraphs, bullets and numbered steps when you let go.
-- **Lays out emails.** A greeting, body and sign-off each get their own space, and back-to-back dictations are spaced properly.
+- **Lays out emails.** A greeting, body and sign-off each get their own space, and back-to-back dictations are spaced properly. Long run-on sentences are split, and points you list out loud become bullets.
 - **Spoken commands.** Say "new line", "new paragraph", "bullet point" or "scratch that".
 - **A small floating pill.** A compact black capsule opens from the center, shows live voice bars and a preview of your words, and closes the moment you let go.
 - **Careful with your cursor.** Switch apps or click mid-sentence and it stops typing, then leaves the full text on your clipboard.
