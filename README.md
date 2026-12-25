@@ -30,6 +30,7 @@ Whisperly is a small menu bar app that turns your voice into text in any app: em
 - **A small floating pill.** A compact black capsule opens from the center, shows live voice bars and a preview of your words, and closes the moment you let go.
 - **Careful with your cursor.** Switch apps or click mid-sentence and it stops typing, then leaves the full text on your clipboard.
 - **Lives in the menu bar.** No Dock icon or windows. The menu shows status, your last 10 transcripts (click to copy), and settings.
+- **Learns your names.** Fix a name after dictating and it remembers the spelling. You can also add people, places and brands under Names & Words. The list stays on your Mac.
 - **Choose your model.** Switch between Whisper `tiny.en`, `base.en` and `small.en` (default) depending on speed versus accuracy.
 - **Starts at login.** Turned on by default and can be toggled from the menu.
 - **Clean output.** Strips Whisper's special tokens and silence markers like `[BLANK_AUDIO]`.
@@ -77,6 +78,8 @@ Sources/Whisperly/
 ├── Transcriber.swift    WhisperKit wrapper
 ├── LiveDictation.swift  decides which words are safe to type
 ├── LiveTyper.swift      types and corrects text at the cursor
+├── Vocabulary.swift     names and words it has learned
+├── WordsView.swift      the Names & Words window
 ├── TextTidier.swift     filler words, paragraphs, lists, email layout
 ├── OverlayPanel.swift   floating pill + animated voice bars
 └── Paster.swift         clipboard + ⌘V
@@ -129,6 +132,7 @@ echo "Your Certificate Name" > .signing-identity
 | Paste all at once instead | Menu bar icon → untick Type While Speaking |
 | Keep every word as spoken | Menu bar icon → untick Tidy Up Text |
 | Copy a recent transcript | Menu bar icon → click an item under "Recent" |
+| Teach it a name | Menu bar icon → Names & Words, or just fix it after dictating |
 | Change model | Menu bar icon → Model |
 | Toggle start at login | Menu bar icon → Start at Login |
 | Restart | Menu bar icon → Restart Whisperly (<kbd>⌘R</kbd>) |

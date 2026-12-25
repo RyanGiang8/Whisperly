@@ -28,7 +28,14 @@ final class LiveTyper {
     /// The Fn (Globe) key can send ordinary key presses of its own.
     private nonisolated static let fnKeys: Set<Int64> = [63, 179]
 
+    /// Called when you fixed a word after dictating it.
+    var onCorrection: ((_ heard: String, _ word: String) -> Void)?
+    /// The last dictation, watched briefly for corrections.
+    private var review: (field: AXUIElement, start: Int, typed: String, seen: String)?
+    private var reviewTask: Task<Void, Never>?
+
     func begin() {
+        finishReview()
         typed = ""
         canRevise = true
         targetApp = NSWorkspace.shared.frontmostApplication?.processIdentifier
@@ -47,6 +54,7 @@ final class LiveTyper {
     func end() {
         if let monitor { NSEvent.removeMonitor(monitor) }
         monitor = nil
+        startReview()
         field = nil
         if !typed.isEmpty { lastFinish = (targetApp, Date(), typed) }
     }
@@ -79,6 +87,47 @@ final class LiveTyper {
             CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: $0) < since
         }
         return acted ? .fresh : judge(last.text.last)
+    }
+
+    // MARK: - Noticing corrections
+
+    /// For a minute and a half, keep an eye on the text just typed (and only
+    /// that text) in case you fix a name.
+    private func startReview() {
+        guard Vocabulary.shared.learns, let field, let start, !typed.isEmpty, isOnTarget else { return }
+        review = (field, start, typed, typed)
+        reviewTask = Task { [weak self] in
+            var previous = ""
+            for _ in 0..<90 {
+                try? await Task.sleep(for: .seconds(1))
+                guard !Task.isCancelled, let self, let review = self.review else { return }
+                let total = Self.count(review.field) ?? 0
+                let length = min(review.typed.utf16.count + 40, total - review.start)
+                // Sent, cleared or closed: judge the last version we saw.
+                guard length > 0, let now = Self.string(in: review.field, CFRange(location: review.start, length: length)) else { break }
+                // Unchanged for a second, so not halfway through a word.
+                if now == previous { self.review?.seen = now }
+                previous = now
+            }
+            guard !Task.isCancelled else { return }
+            self?.finishReview()
+        }
+    }
+
+    private func finishReview() {
+        reviewTask?.cancel()
+        reviewTask = nil
+        guard let done = review else { return }
+        review = nil
+        for fix in Vocabulary.corrections(from: Self.plain(done.typed), to: Self.plain(done.seen)) {
+            onCorrection?(fix.heard, fix.word)
+        }
+    }
+
+    private static func count(_ element: AXUIElement) -> Int? {
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, kAXNumberOfCharactersAttribute as CFString, &value) == .success else { return nil }
+        return value as? Int
     }
 
     // MARK: - Reading the text field

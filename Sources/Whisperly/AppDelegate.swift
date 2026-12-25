@@ -1,5 +1,6 @@
 import AppKit
 import ServiceManagement
+import SwiftUI
 
 /// Thread-safe "first caller wins" flag, used by the transcription timeout.
 final class OnceFlag: @unchecked Sendable {
@@ -24,12 +25,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var history: [String] = []
     private var modelReady = false
     private var busy = false
+    private var learned: String?
+    private var wordsWindow: NSWindow?
 
     // Live dictation state for the recording in progress.
     private let typer = LiveTyper()
     private var live = LiveTranscript()
     private var liveOffset = 0          // samples already finalized
     private var liveTask: Task<Void, Never>?
+    private var names: [String] = []    // from your list, that this dictation may mention
 
     /// Menu toggle. Off = paste everything at once on release.
     private var typesLive: Bool {
@@ -67,6 +71,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // Perceptual-ish scaling so quiet speech still moves the bars.
             let level = CGFloat(min(1.0, pow(Double(rms) * 14.0, 0.55)))
             self?.overlay.pushLevel(level)
+        }
+
+        typer.onCorrection = { [weak self] heard, word in
+            Vocabulary.shared.learn(heard: heard, word: word)
+            self?.learned = word
+            self?.rebuildMenu()
         }
 
         hotkey.onPress = { [weak self] in self?.startDictation() }
@@ -148,6 +158,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func startLivePasses() {
         live = LiveTranscript()
         liveOffset = 0
+        names = []
         typer.begin()
         let typing = typesLive && AXIsProcessTrusted()
         let tidying = tidiesText
@@ -162,10 +173,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     continue
                 }
                 lastCount = samples.count
-                guard let pieces = try? await self.transcriber.pieces(samples: samples, live: true),
+                guard let pieces = try? await self.transcriber.pieces(samples: samples, live: true, names: self.names),
                       !Task.isCancelled else { continue }
 
-                self.live.ingest(pieces: pieces.map(\.words), tidy: tidying)
+                self.listenFor(pieces.flatMap(\.words))
+                let heard = pieces.map { Vocabulary.shared.fix($0.words) }
+                self.live.ingest(pieces: heard, tidy: tidying)
                 self.overlay.setText(confirmed: self.live.confirmed, latest: self.live.latest)
                 if typing {
                     self.typer.update(to: self.live.confirmed.joined(separator: " "))
@@ -174,7 +187,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 // Long dictation: lock in finished sentences so each pass
                 // only re-reads recent audio and stays quick.
                 if samples.count > 8 * 16000 {
-                    if let count = self.live.freezeFinished(pieces: pieces.map(\.words), tidy: tidying,
+                    if let count = self.live.freezeFinished(pieces: heard, tidy: tidying,
                                                             force: samples.count > 18 * 16000) {
                         self.liveOffset += pieces[count - 1].endSample
                         lastCount = 0
@@ -182,6 +195,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
         }
+    }
+
+    private func listenFor(_ words: [String]) {
+        for name in Vocabulary.shared.hints(for: words) where !names.contains(name) && names.count < 6 { names.append(name) }
     }
 
     private func finishDictation() {
@@ -209,10 +226,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 await self.liveTask?.value     // the model runs one pass at a time
                 let rest = Array(samples.dropFirst(self.liveOffset))
                 let transcriber = self.transcriber
+                let names = self.names
                 let ending = try await Self.withTimeout(seconds: 45) {
-                    try await transcriber.transcribe(samples: rest)
+                    try await transcriber.transcribe(samples: rest, names: names)
                 }
-                var text = self.live.finished(with: ending)
+                var text = Vocabulary.shared.fix(self.live.finished(with: ending))
                 if self.tidiesText {
                     text = self.typer.allowsLineBreaks ? TextTidier.tidy(text) : TextTidier.clean(text)
                 }
@@ -363,6 +381,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         tidyItem.state = tidiesText ? .on : .off
         menu.addItem(tidyItem)
 
+        let words = NSMenuItem(title: "Names & Words…",
+                               action: #selector(showWords),
+                               keyEquivalent: "")
+        words.target = self
+        menu.addItem(words)
+        if let learned {
+            let note = NSMenuItem(title: "Learned “\(learned)”", action: nil, keyEquivalent: "")
+            note.isEnabled = false
+            note.indentationLevel = 1
+            menu.addItem(note)
+        }
+
         let login = NSMenuItem(title: "Start at Login",
                                action: #selector(toggleLogin(_:)),
                                keyEquivalent: "")
@@ -389,6 +419,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
         pasteboard.setString(history[sender.tag], forType: .string)
+    }
+
+    @objc private func showWords() {
+        learned = nil
+        rebuildMenu()
+        if wordsWindow == nil {
+            let window = NSWindow(contentViewController: NSHostingController(rootView: WordsView(vocabulary: .shared)))
+            window.title = "Names & Words"
+            window.styleMask = [.titled, .closable]
+            window.isReleasedWhenClosed = false
+            window.center()
+            wordsWindow = window
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        wordsWindow?.makeKeyAndOrderFront(nil)
     }
 
     @objc private func pickModel(_ sender: NSMenuItem) {

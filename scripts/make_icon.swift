@@ -1,5 +1,5 @@
 // Renders the Whisperly app icon: black/graphite rounded square
-// with five clean white bars. Run: swift scripts/make_icon.swift
+// with the pill's uneven white bars. Run: swift scripts/make_icon.swift
 import AppKit
 
 let sizes = [16, 32, 64, 128, 256, 512, 1024]
@@ -7,8 +7,10 @@ let iconsetURL = URL(fileURLWithPath: "AppIcon.iconset")
 try? FileManager.default.removeItem(at: iconsetURL)
 try! FileManager.default.createDirectory(at: iconsetURL, withIntermediateDirectories: true)
 
-// Waveform silhouette (relative heights).
-let bars: [CGFloat] = [0.32, 0.62, 1.0, 0.62, 0.32]
+// The recording pill's own bars, caught mid-word. Tiny sizes get fewer,
+// thicker bars with the same lopsided shape so they stay crisp.
+let pillBars: [CGFloat] = [0.30, 0.63, 0.45, 0.54, 1.0, 0.73, 0.48, 0.85, 0.70, 0.29, 0.32]
+let smallBars: [CGFloat] = [0.24, 0.45, 1.0, 0.75, 0.47, 0.72, 0.37]
 
 func render(_ pixels: Int) -> NSBitmapImageRep {
     let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: pixels, pixelsHigh: pixels,
@@ -32,10 +34,12 @@ func render(_ pixels: Int) -> NSBitmapImageRep {
     gradient.draw(in: path, angle: -90)
 
     // Waveform bars.
-    let waveWidth = square.width * 0.44
-    let maxBarHeight = square.height * 0.46
-    let barWidth = waveWidth / (CGFloat(bars.count) * 1.9)
-    let gap = (waveWidth - barWidth * CGFloat(bars.count)) / CGFloat(bars.count - 1)
+    let bars = pixels <= 32 ? smallBars : pillBars
+    let waveWidth = square.width * (pixels <= 32 ? 0.60 : 0.61)
+    let maxBarHeight = square.height * (pixels <= 32 ? 0.56 : 0.48)
+    let step = waveWidth / (CGFloat(bars.count) - 0.5)
+    let barWidth = step * 0.5
+    let gap = step - barWidth
     var x = square.midX - waveWidth / 2
 
     for h in bars {

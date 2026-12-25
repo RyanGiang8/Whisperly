@@ -50,13 +50,14 @@ actor Transcriber {
         let endSample: Int
     }
 
-    func transcribe(samples: [Float]) async throws -> String {
-        try await pieces(samples: samples, live: false).flatMap(\.words).joined(separator: " ")
+    func transcribe(samples: [Float], names: [String] = []) async throws -> String {
+        try await pieces(samples: samples, live: false, names: names).flatMap(\.words).joined(separator: " ")
     }
 
     /// `live` passes run many times a second apart, so they skip Whisper's
     /// slow retries; the final pass keeps them for accuracy.
-    func pieces(samples: [Float], live: Bool) async throws -> [Piece] {
+    /// `names` are spellings to listen out for.
+    func pieces(samples: [Float], live: Bool, names: [String] = []) async throws -> [Piece] {
         guard let kit = whisperKit else {
             throw NSError(domain: "Whisperly", code: 2,
                           userInfo: [NSLocalizedDescriptionKey: "Model not loaded yet"])
@@ -66,12 +67,17 @@ actor Transcriber {
         // Whisper needs at least ~0.5 s of audio to behave.
         guard samples.count > 8000 else { return [] }
 
-        let options = DecodingOptions(
+        var options = DecodingOptions(
             task: .transcribe,
             language: "en",
             temperature: 0,
             temperatureFallbackCount: live ? 0 : 5
         )
+        if !names.isEmpty, let tokenizer = kit.tokenizer {
+            // Reads like the text just before this, so Whisper copies the spelling.
+            options.promptTokens = tokenizer.encode(text: " I spoke with " + names.joined(separator: ", ") + ".")
+                .filter { $0 < tokenizer.specialTokens.specialTokenBegin }
+        }
         let results: [TranscriptionResult] = try await kit.transcribe(audioArray: samples,
                                                                       decodeOptions: options)
         return results.flatMap(\.segments).map { segment in
