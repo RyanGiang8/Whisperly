@@ -32,6 +32,12 @@ struct LiveTranscript {
         confirmed = Array(confirmed.prefix(keep)) + stable.dropFirst(keep)
     }
 
+    /// What to show while a pass is still reading: everything known so far,
+    /// plus any words it has found past that.
+    func preview(reading window: [String]) -> [String] {
+        latest + (frozen + window).dropFirst(latest.count)
+    }
+
     /// Lock in the first `count` words of the window so their audio can be
     /// dropped. Returns false if they aren't all confirmed yet.
     mutating func freeze(_ words: [String]) -> Bool {
@@ -45,6 +51,23 @@ struct LiveTranscript {
         return true
     }
 
+    /// Lock in everything so far. For when you finished a sentence, paused,
+    /// and have started on the next one.
+    mutating func freezeAll() {
+        frozen = latest
+        confirmed = latest
+    }
+
+    /// A quicker, rougher reading, with the words already read properly put in
+    /// place of its guesses.
+    func improving(_ rough: [String]) -> [String] {
+        let count = min(latest.count, rough.count)
+        guard count > 0 else { return rough }
+        let same = zip(latest, rough).filter { Self.key($0) == Self.key($1) }.count
+        guard same * 10 >= count * 7 else { return rough }
+        return Array(latest.prefix(count) + rough.dropFirst(count))
+    }
+
     // MARK: - Working in recognized pieces
 
     mutating func ingest(pieces: [[String]], tidy: Bool) {
@@ -53,12 +76,15 @@ struct LiveTranscript {
 
     /// Lock in pieces up to the last finished sentence, so the audio is never
     /// cut mid-sentence. `force` cuts at any piece when a sentence runs very
-    /// long. Returns how many pieces were locked, or nil if it isn't safe yet.
-    mutating func freezeFinished(pieces: [[String]], tidy: Bool, force: Bool) -> Int? {
+    /// long. `trusting` takes one good pass as enough, for when nothing is
+    /// being typed yet. Returns how many pieces were locked, or nil if it
+    /// isn't safe yet.
+    mutating func freezeFinished(pieces: [[String]], tidy: Bool, force: Bool, trusting: Bool = false) -> Int? {
         let finished = pieces.dropLast().lastIndex { $0.last.map(TextTidier.endsSentence) ?? false }
         guard let last = finished ?? (force && pieces.count > 1 ? pieces.count - 2 : nil) else { return nil }
         let done = Self.words(Array(pieces[...last]), tidy: tidy)
         let all = Self.words(pieces, tidy: tidy)
+        if trusting { confirmed = latest }
         guard !done.isEmpty, done.map(Self.key) == all.prefix(done.count).map(Self.key),
               freeze(done) else { return nil }
         return last + 1

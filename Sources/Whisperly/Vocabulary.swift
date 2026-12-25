@@ -16,6 +16,8 @@ final class Vocabulary: ObservableObject {
         didSet { sounds = entries.map { Sound(word: $0.word, heard: Set($0.heard), fold: Self.fold($0.word)) } }
     }
 
+    var words: [String] { entries.map(\.word) }
+
     /// The list, ready to compare against speech.
     private struct Sound {
         let word: String, heard: Set<String>, fold: String, skeleton: String

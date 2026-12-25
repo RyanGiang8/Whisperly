@@ -252,7 +252,7 @@ final class LiveTyper {
         // it; otherwise delete backwards.
         let selected = verified && !old.isEmpty && !addition.isEmpty && selectTail(old)
         let deletions = selected ? 0 : old.count
-        if !breaks {
+        if !breaks, !current.isEmpty {
             Self.queue.async { Self.send(deletions: deletions, insert: addition) }
             return true
         }

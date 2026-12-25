@@ -13,6 +13,9 @@ final class AudioRecorder {
     /// Called on the main thread with the RMS level (0…~0.5) of each audio chunk.
     var onLevel: ((Float) -> Void)?
 
+    /// Gets each stretch of 16 kHz audio as it arrives. Set before `start()`.
+    var onSamples: (@Sendable ([Float]) -> Void)?
+
     static func requestPermission(_ completion: @escaping (Bool) -> Void) {
         switch AVCaptureDevice.authorizationStatus(for: .audio) {
         case .authorized:
@@ -70,6 +73,7 @@ final class AudioRecorder {
                 self.lock.lock()
                 self.samples.append(contentsOf: chunk)
                 self.lock.unlock()
+                self.onSamples?(chunk)
 
                 var sum: Float = 0
                 for s in chunk { sum += s * s }
@@ -113,6 +117,7 @@ final class AudioRecorder {
             self.lock.lock()
             self.samples.append(contentsOf: chunk)
             self.lock.unlock()
+            self.onSamples?(chunk)
             let rms = chunk.isEmpty ? 0 : sqrt(chunk.reduce(0) { $0 + $1 * $1 } / Float(chunk.count))
             self.onLevel?(rms)
         }
@@ -124,6 +129,13 @@ final class AudioRecorder {
         lock.lock()
         defer { lock.unlock() }
         return Array(samples.dropFirst(start))
+    }
+
+    /// How much has been captured so far.
+    var sampleCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return samples.count
     }
 
     /// Stops recording and returns the captured 16 kHz mono samples.

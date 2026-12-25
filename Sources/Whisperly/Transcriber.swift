@@ -48,6 +48,16 @@ actor Transcriber {
     struct Piece: Sendable {
         let words: [String]
         let endSample: Int
+        /// Whisper's own test for "good enough, no retry needed".
+        var sure = true
+    }
+
+    /// Lets a pass be dropped halfway when a better one is about to start.
+    final class Stop: @unchecked Sendable {
+        private let lock = NSLock()
+        private var on = false
+        var isSet: Bool { lock.lock(); defer { lock.unlock() }; return on }
+        func set() { lock.lock(); on = true; lock.unlock() }
     }
 
     func transcribe(samples: [Float], names: [String] = []) async throws -> String {
@@ -56,8 +66,11 @@ actor Transcriber {
 
     /// `live` passes run many times a second apart, so they skip Whisper's
     /// slow retries; the final pass keeps them for accuracy.
-    /// `names` are spellings to listen out for.
-    func pieces(samples: [Float], live: Bool, names: [String] = []) async throws -> [Piece] {
+    /// `names` are spellings to listen out for. `onWords` gets the words read
+    /// so far while the pass is still running.
+    func pieces(samples: [Float], live: Bool, names: [String] = [],
+                stop: Stop? = nil,
+                onWords: (@Sendable ([String]) -> Void)? = nil) async throws -> [Piece] {
         guard let kit = whisperKit else {
             throw NSError(domain: "Whisperly", code: 2,
                           userInfo: [NSLocalizedDescriptionKey: "Model not loaded yet"])
@@ -79,10 +92,16 @@ actor Transcriber {
                 .filter { $0 < tokenizer.specialTokens.specialTokenBegin }
         }
         let results: [TranscriptionResult] = try await kit.transcribe(audioArray: samples,
-                                                                      decodeOptions: options)
+                                                                      decodeOptions: options,
+                                                                      callback: { progress in
+            // The last word may still be half finished.
+            onWords?(Self.cleanup(progress.text).split(separator: " ").dropLast().map(String.init))
+            return stop?.isSet == true ? false : nil
+        })
         return results.flatMap(\.segments).map { segment in
             Piece(words: Self.cleanup(segment.text).split(separator: " ").map(String.init),
-                  endSample: Int(segment.end * 16000))
+                  endSample: Int(segment.end * 16000),
+                  sure: segment.avgLogprob > -1 && segment.compressionRatio < 2.4)
         }
     }
 
