@@ -5,7 +5,7 @@
 <h1 align="center">Whisperly</h1>
 
 <p align="center">
-  Hold <kbd>Fn</kbd>, speak, let go. Your words appear wherever your cursor is.<br>
+  Hold <kbd>Fn</kbd> and speak. Your words appear wherever your cursor is, as you say them.<br>
   An open-source, fully on-device take on Wispr Flow for macOS.
 </p>
 
@@ -21,10 +21,14 @@ Whisperly is a small menu bar app that turns your voice into text in any app: em
 
 ## Features
 
-- **Push-to-talk on the Fn (🌐) key.** Hold to record, release to paste. Works in any app.
+- **Push-to-talk on the Fn (🌐) key.** Hold to talk, release to finish. Works in any app.
 - **Fully on-device.** Transcription runs locally with Whisper via WhisperKit. No cloud, no API keys, works offline after the first model download.
-- **Pastes for you.** The text lands at your cursor, and your clipboard is restored right after.
-- **A small floating pill.** A compact black capsule opens from the center when you start talking, shows live voice bars, and closes the moment you let go.
+- **Types while you talk.** Words are typed at your cursor a second or two behind your voice, and the final pass fixes anything it misheard.
+- **Tidies up as it goes.** Drops "um", "uh" and stutters, then adds paragraphs, bullets and numbered steps when you let go.
+- **Lays out emails.** A greeting, body and sign-off each get their own space, and back-to-back dictations are spaced properly.
+- **Spoken commands.** Say "new line", "new paragraph", "bullet point" or "scratch that".
+- **A small floating pill.** A compact black capsule opens from the center, shows live voice bars and a preview of your words, and closes the moment you let go.
+- **Careful with your cursor.** Switch apps or click mid-sentence and it stops typing, then leaves the full text on your clipboard.
 - **Lives in the menu bar.** No Dock icon or windows. The menu shows status, your last 10 transcripts (click to copy), and settings.
 - **Choose your model.** Switch between Whisper `tiny.en`, `base.en` and `small.en` (default) depending on speed versus accuracy.
 - **Starts at login.** Turned on by default and can be toggled from the menu.
@@ -36,17 +40,20 @@ Whisperly is a small menu bar app that turns your voice into text in any app: em
 ```
 Fn down ─▶ AVAudioEngine captures mic ─▶ resampled to 16 kHz mono
                      │
-                     └─▶ live level meter ─▶ floating pill
-Fn up ───▶ WhisperKit (Whisper on Core ML) ─▶ text cleanup
-                     ─▶ clipboard + simulated ⌘V ─▶ clipboard restored
+                     ├─▶ live level meter ─▶ floating pill
+                     └─▶ WhisperKit, over and over ─▶ preview in the pill
+                                                 └─▶ confirmed words typed at the cursor
+Fn up ───▶ one last pass ─▶ paragraphs, lists, email layout ─▶ text at the cursor corrected
 ```
 
 1. **Hotkey:** a global `NSEvent` monitor watches the Fn key's modifier flag.
 2. **Recording:** `AVAudioEngine` taps the microphone, and `AVAudioConverter` resamples to the 16 kHz mono Float32 audio Whisper expects.
 3. **Transcription:** [WhisperKit](https://github.com/argmaxinc/WhisperKit) runs a Core ML build of Whisper on the CPU and GPU. Models download once from Hugging Face (`argmaxinc/whisperkit-coreml`) into `~/Documents/huggingface/`.
-4. **Paste:** the text goes on the clipboard, a `⌘V` keystroke is sent with `CGEvent`, and the previous clipboard is put back.
+4. **Live words:** Whisper changes its mind about the last few words as it hears more, so a word is only typed once two passes in a row agree on it. Finished sentences are locked in to keep each pass short.
+5. **Tidying:** plain rules, no AI, so it's instant and never adds words you didn't say.
+6. **Typing:** words are sent as keystrokes with `CGEvent`. Text with line breaks is pasted instead, because pressing Return would send the message in most chat apps, and your clipboard is put back after.
 
-A note on performance: Whisperly runs the model on the GPU rather than the Neural Engine. On recent macOS versions the Neural Engine recompiles the model on every launch and first use, which can take a minute or more. The GPU path loads in seconds and transcribes a sentence in about a second.
+A note on performance: Whisperly runs the model on the GPU and CPU rather than the Neural Engine. On recent macOS versions the Neural Engine recompiles the model on every launch and first use, which can take a minute or more. This way it loads in seconds and transcribes a sentence in a second or two.
 
 ## Built with
 
@@ -57,9 +64,9 @@ A note on performance: Whisperly runs the model on the GPU rather than the Neura
 | Audio | AVFoundation: `AVAudioEngine`, `AVAudioConverter` |
 | Speech-to-text | [WhisperKit](https://github.com/argmaxinc/WhisperKit) by Argmax, on Core ML |
 | Model | [OpenAI Whisper](https://github.com/openai/whisper), English-only `tiny`, `base` and `small` variants |
-| System | `CGEvent` for paste, Accessibility API, `SMAppService` for login item |
+| System | `CGEvent` for typing and paste, Accessibility API, `SMAppService` for login item |
 
-The app is under 900 lines of Swift across seven files, with no Xcode project. It's a plain Swift package plus a build script that assembles the `.app` bundle.
+The app is about 1,600 lines of Swift across ten files, with no Xcode project. It's a plain Swift package plus a build script that assembles the `.app` bundle.
 
 ```
 Sources/Whisperly/
@@ -67,7 +74,10 @@ Sources/Whisperly/
 ├── AppDelegate.swift    menu, dictation flow, model loading, login item
 ├── HotkeyManager.swift  Fn key monitor
 ├── AudioRecorder.swift  mic capture + 16 kHz resampling
-├── Transcriber.swift    WhisperKit wrapper and text cleanup
+├── Transcriber.swift    WhisperKit wrapper
+├── LiveDictation.swift  decides which words are safe to type
+├── LiveTyper.swift      types and corrects text at the cursor
+├── TextTidier.swift     filler words, paragraphs, lists, email layout
 ├── OverlayPanel.swift   floating pill + animated voice bars
 └── Paster.swift         clipboard + ⌘V
 ```
@@ -78,6 +88,10 @@ Sources/Whisperly/
 - An Apple Silicon Mac (M1 or newer) is recommended
 - Xcode 15+ or the Xcode Command Line Tools (for `swift`)
 - About 500 MB free for the default `small.en` model
+
+## Download
+
+Get the latest [Whisperly.zip](https://github.com/RyanGiang8/Whisperly/releases/latest/download/Whisperly.zip), unzip it and drag Whisperly into Applications. It needs an Apple silicon Mac. The app isn't notarized by Apple, so macOS blocks the first launch: go to **System Settings → Privacy & Security** and choose **Open Anyway**. Then follow the first launch steps below.
 
 ## Build and install
 
@@ -110,6 +124,10 @@ echo "Your Certificate Name" > .signing-identity
 | Action | How |
 |---|---|
 | Dictate | Hold <kbd>Fn</kbd>, speak, release |
+| Break up text | Say "new line", "new paragraph" or "bullet point" |
+| Undo the last sentence | Say "scratch that" |
+| Paste all at once instead | Menu bar icon → untick Type While Speaking |
+| Keep every word as spoken | Menu bar icon → untick Tidy Up Text |
 | Copy a recent transcript | Menu bar icon → click an item under "Recent" |
 | Change model | Menu bar icon → Model |
 | Toggle start at login | Menu bar icon → Start at Login |

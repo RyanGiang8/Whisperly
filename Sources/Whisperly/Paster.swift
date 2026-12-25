@@ -11,7 +11,7 @@ enum Paster {
         pasteboard.setString(text, forType: .string)
     }
 
-    static func paste(_ text: String) {
+    static func paste(_ text: String, restoreAfter delay: Double = 0.6) {
         let pasteboard = NSPasteboard.general
 
         // Snapshot current clipboard so we can restore it.
@@ -27,11 +27,14 @@ enum Paster {
 
         pasteboard.clearContents()
         pasteboard.setString(text, forType: .string)
+        let ours = pasteboard.changeCount
 
         sendCmdV()
 
         // Restore original clipboard after the paste lands.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+            // You copied something in the meantime: keep that instead.
+            guard pasteboard.changeCount == ours else { return }
             pasteboard.clearContents()
             if !savedItems.isEmpty {
                 pasteboard.writeObjects(savedItems)

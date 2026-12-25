@@ -21,11 +21,12 @@ actor Transcriber {
         loadedModel = nil
         // Run on CPU+GPU, not the Neural Engine: on macOS 26 the ANE
         // recompiles the model (40 s+ each time), which made dictation
-        // look frozen on "Transcribing…".
+        // look frozen on "Transcribing…". The decoder stays on the CPU so a
+        // busy browser tab or game can't slow live typing to a crawl.
         let compute = ModelComputeOptions(
             melCompute: .cpuAndGPU,
             audioEncoderCompute: .cpuAndGPU,
-            textDecoderCompute: .cpuAndGPU,
+            textDecoderCompute: .cpuOnly,
             prefillCompute: .cpuOnly
         )
         // load: true — otherwise WhisperKit defers loading until the first
@@ -43,22 +44,46 @@ actor Transcriber {
 
     var currentModel: String? { loadedModel }
 
+    /// A stretch of recognized speech and where it ends in the audio.
+    struct Piece: Sendable {
+        let words: [String]
+        let endSample: Int
+    }
+
     func transcribe(samples: [Float]) async throws -> String {
+        try await pieces(samples: samples, live: false).flatMap(\.words).joined(separator: " ")
+    }
+
+    /// `live` passes run many times a second apart, so they skip Whisper's
+    /// slow retries; the final pass keeps them for accuracy.
+    func pieces(samples: [Float], live: Bool) async throws -> [Piece] {
         guard let kit = whisperKit else {
             throw NSError(domain: "Whisperly", code: 2,
                           userInfo: [NSLocalizedDescriptionKey: "Model not loaded yet"])
         }
+        // Whisper invents words when a clip ends in silence.
+        let samples = Self.trimTrailingSilence(samples)
         // Whisper needs at least ~0.5 s of audio to behave.
-        guard samples.count > 8000 else { return "" }
+        guard samples.count > 8000 else { return [] }
 
         let options = DecodingOptions(
             task: .transcribe,
             language: "en",
-            temperature: 0
+            temperature: 0,
+            temperatureFallbackCount: live ? 0 : 5
         )
-        let results = try await kit.transcribe(audioArray: samples, decodeOptions: options)
-        let raw = results.map(\.text).joined(separator: " ")
-        return Self.cleanup(raw)
+        let results: [TranscriptionResult] = try await kit.transcribe(audioArray: samples,
+                                                                      decodeOptions: options)
+        return results.flatMap(\.segments).map { segment in
+            Piece(words: Self.cleanup(segment.text).split(separator: " ").map(String.init),
+                  endSample: Int(segment.end * 16000))
+        }
+    }
+
+    /// Drops near-digital silence from the end, keeping a short tail.
+    static func trimTrailingSilence(_ samples: [Float]) -> [Float] {
+        guard let last = samples.lastIndex(where: { abs($0) > 0.004 }) else { return [] }
+        return Array(samples.prefix(last + 4800))
     }
 
     /// Strips Whisper special tokens and tidies whitespace.
@@ -66,13 +91,12 @@ actor Transcriber {
         var out = text.replacingOccurrences(of: "<\\|[^|]*\\|>",
                                             with: "",
                                             options: .regularExpression)
+        // Whisper emits bracketed noise labels on silence, e.g. [BLANK_AUDIO].
+        out = out.replacingOccurrences(of: "\\[[^\\]]*\\]|\\(silence\\)",
+                                       with: "",
+                                       options: [.regularExpression, .caseInsensitive])
         out = out.replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
         out = out.trimmingCharacters(in: .whitespacesAndNewlines)
-        // Whisper sometimes emits bracketed noise labels on silence.
-        let noise = ["[BLANK_AUDIO]", "[NO SPEECH]", "(silence)", "[silence]"]
-        if noise.contains(where: { out.caseInsensitiveCompare($0) == .orderedSame }) {
-            return ""
-        }
         return out
     }
 }

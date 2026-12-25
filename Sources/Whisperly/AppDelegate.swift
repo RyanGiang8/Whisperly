@@ -25,6 +25,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var modelReady = false
     private var busy = false
 
+    // Live dictation state for the recording in progress.
+    private let typer = LiveTyper()
+    private var live = LiveTranscript()
+    private var liveOffset = 0          // samples already finalized
+    private var liveTask: Task<Void, Never>?
+
+    /// Menu toggle. Off = paste everything at once on release.
+    private var typesLive: Bool {
+        get { UserDefaults.standard.object(forKey: "typeWhileSpeaking") as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: "typeWhileSpeaking") }
+    }
+
+    /// Menu toggle. Drops filler words and adds paragraphs and lists.
+    private var tidiesText: Bool {
+        get { UserDefaults.standard.object(forKey: "tidyText") as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: "tidyText") }
+    }
+
     private var selectedModel: String {
         get { UserDefaults.standard.string(forKey: "model") ?? Transcriber.defaultModel }
         set { UserDefaults.standard.set(newValue, forKey: "model") }
@@ -85,8 +103,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         alert.informativeText = """
             Status: \(statusText)
 
-            Hold the Fn (🌐) key anywhere, speak, release — \
-            the text pastes where your cursor is. \
+            Hold the Fn (🌐) key anywhere and speak — \
+            the words appear where your cursor is. \
             The mic icon in the menu bar has history and settings.
             """
         alert.addButton(withTitle: "OK")
@@ -118,9 +136,51 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             try recorder.start()
             overlay.showRecording()
             setStatus("Listening…", symbol: "mic.fill")
+            startLivePasses()
         } catch {
             overlay.hide()
             setStatus("Mic error: \(error.localizedDescription)", symbol: "mic.slash")
+        }
+    }
+
+    /// While Fn is held, keep re-reading the audio: newest words go to the
+    /// pill, confirmed words get typed at the cursor.
+    private func startLivePasses() {
+        live = LiveTranscript()
+        liveOffset = 0
+        typer.begin()
+        let typing = typesLive && AXIsProcessTrusted()
+        let tidying = tidiesText
+
+        liveTask = Task {
+            var lastCount = 0
+            while !Task.isCancelled, self.recorder.isRecording {
+                let samples = self.recorder.snapshotSamples(from: self.liveOffset)
+                // Wait for the first second, then for a little new audio.
+                guard samples.count > 16000, abs(samples.count - lastCount) > 4000 else {
+                    try? await Task.sleep(nanoseconds: 40_000_000)
+                    continue
+                }
+                lastCount = samples.count
+                guard let pieces = try? await self.transcriber.pieces(samples: samples, live: true),
+                      !Task.isCancelled else { continue }
+
+                self.live.ingest(pieces: pieces.map(\.words), tidy: tidying)
+                self.overlay.setText(confirmed: self.live.confirmed, latest: self.live.latest)
+                if typing {
+                    self.typer.update(to: self.live.confirmed.joined(separator: " "))
+                }
+
+                // Long dictation: lock in finished sentences so each pass
+                // only re-reads recent audio and stays quick.
+                if samples.count > 8 * 16000 {
+                    if let count = self.live.freezeFinished(pieces: pieces.map(\.words), tidy: tidying,
+                                                            force: samples.count > 18 * 16000) {
+                        self.liveOffset += pieces[count - 1].endSample
+                        lastCount = 0
+                    }
+                }
+            }
         }
     }
 
@@ -129,40 +189,67 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let samples = recorder.stop()
         // Pill goes away the moment Fn is released.
         overlay.hide()
+        liveTask?.cancel()
         guard samples.count > 8000 else {
+            typer.end()
             setStatus("Ready — hold Fn to dictate", symbol: "mic")
             return
         }
 
         busy = true
         setStatus("Transcribing…", symbol: "waveform")
+        let typing = typesLive
 
         Task {
-            defer { self.busy = false }
+            defer {
+                self.typer.end()
+                self.busy = false
+            }
             do {
+                await self.liveTask?.value     // the model runs one pass at a time
+                let rest = Array(samples.dropFirst(self.liveOffset))
                 let transcriber = self.transcriber
-                let text = try await Self.withTimeout(seconds: 45) {
-                    try await transcriber.transcribe(samples: samples)
+                let ending = try await Self.withTimeout(seconds: 45) {
+                    try await transcriber.transcribe(samples: rest)
                 }
-                if !text.isEmpty {
-                    self.addToHistory(text)
-                    if AXIsProcessTrusted() {
-                        Paster.paste(text)
-                        self.setStatus("Ready — hold Fn to dictate", symbol: "mic")
-                    } else {
-                        // Can't synthesize Cmd+V without Accessibility —
-                        // leave the text on the clipboard instead.
-                        Paster.copyOnly(text)
-                        self.setStatus("Copied — press ⌘V (grant Accessibility for auto-paste)",
-                                       symbol: "exclamationmark.triangle")
-                        _ = HotkeyManager.ensureAccessibilityPermission()
-                    }
-                } else {
-                    self.setStatus("Ready — hold Fn to dictate", symbol: "mic")
+                var text = self.live.finished(with: ending)
+                if self.tidiesText {
+                    text = self.typer.allowsLineBreaks ? TextTidier.tidy(text) : TextTidier.clean(text)
                 }
+                self.deliver(text, typing: typing)
             } catch {
                 self.setStatus("Transcribe failed: \(error.localizedDescription)", symbol: "xmark.circle")
             }
+        }
+    }
+
+    /// Put the final text at the cursor, finishing or correcting whatever
+    /// was typed live.
+    private func deliver(_ text: String, typing: Bool) {
+        let ready = "Ready — hold Fn to dictate"
+        guard !text.isEmpty || !typer.typed.isEmpty else {
+            setStatus(ready, symbol: "mic")
+            return
+        }
+        if !text.isEmpty { addToHistory(text) }
+
+        if !AXIsProcessTrusted() {
+            // Can't send keys without Accessibility — leave the text on the
+            // clipboard instead.
+            Paster.copyOnly(text)
+            setStatus("Copied — press ⌘V (grant Accessibility for auto-paste)",
+                      symbol: "exclamationmark.triangle")
+            _ = HotkeyManager.ensureAccessibilityPermission()
+        } else if !typing || (typer.typed.isEmpty && !typer.isOnTarget) {
+            Paster.paste(typer.isOnTarget ? typer.fitted(text) : text)
+            setStatus(ready, symbol: "mic")
+        } else if text.contains("\n") ? typer.replace(with: text) : typer.update(to: text) {
+            setStatus(ready, symbol: "mic")
+        } else {
+            // You clicked or switched apps mid-sentence, so fixing the typed
+            // text isn't safe. Hand over the full version instead.
+            Paster.copyOnly(text)
+            setStatus("Full text copied — press ⌘V", symbol: "doc.on.clipboard")
         }
     }
 
@@ -262,6 +349,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         modelItem.submenu = modelMenu
         menu.addItem(modelItem)
 
+        let liveItem = NSMenuItem(title: "Type While Speaking",
+                                  action: #selector(toggleLive(_:)),
+                                  keyEquivalent: "")
+        liveItem.target = self
+        liveItem.state = typesLive ? .on : .off
+        menu.addItem(liveItem)
+
+        let tidyItem = NSMenuItem(title: "Tidy Up Text",
+                                  action: #selector(toggleTidy(_:)),
+                                  keyEquivalent: "")
+        tidyItem.target = self
+        tidyItem.state = tidiesText ? .on : .off
+        menu.addItem(tidyItem)
+
         let login = NSMenuItem(title: "Start at Login",
                                action: #selector(toggleLogin(_:)),
                                keyEquivalent: "")
@@ -303,6 +404,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         task.arguments = ["-c", "sleep 0.5; /usr/bin/open \"\(bundlePath)\""]
         try? task.run()
         NSApp.terminate(nil)
+    }
+
+    @objc private func toggleLive(_ sender: NSMenuItem) {
+        typesLive.toggle()
+        rebuildMenu()
+    }
+
+    @objc private func toggleTidy(_ sender: NSMenuItem) {
+        tidiesText.toggle()
+        rebuildMenu()
     }
 
     @objc private func toggleLogin(_ sender: NSMenuItem) {

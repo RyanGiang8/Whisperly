@@ -74,17 +74,85 @@ final class WaveformView: NSView {
     }
 }
 
+/// One line of live text. Confirmed words are white, words still being worked
+/// out are grey. When it runs out of room the newest words stay in view and
+/// older ones slide out under a soft fade on the left.
+final class LiveTextView: NSView {
+    private var line = NSAttributedString()
+    private(set) var textWidth: CGFloat = 0
+    private var scroll: CGFloat = 0
+    private var firstWord = 0
+
+    func set(confirmed: [String], latest: [String]) {
+        let font = NSFont.systemFont(ofSize: 12, weight: .medium)
+        // Only the tail can ever be visible.
+        let start = max(0, latest.count - 24)
+        let text = NSMutableAttributedString()
+        for i in start..<max(start, latest.count) {
+            let color = NSColor(calibratedWhite: i < confirmed.count ? 0.97 : 0.55, alpha: 1)
+            text.append(NSAttributedString(string: (i > start ? " " : "") + latest[i],
+                                           attributes: [.font: font, .foregroundColor: color]))
+        }
+        // Dropping words off the front must not make the line jump.
+        if start > firstWord {
+            let dropped = latest[firstWord..<start].joined(separator: " ") + " "
+            scroll = max(0, scroll - (dropped as NSString).size(withAttributes: [.font: font]).width)
+        }
+        firstWord = start
+        line = text
+        textWidth = ceil(text.size().width)
+        needsDisplay = true
+    }
+
+    func reset() {
+        line = NSAttributedString()
+        textWidth = 0
+        scroll = 0
+        firstWord = 0
+        needsDisplay = true
+    }
+
+    func tick(dt: Double) {
+        let target = max(0, textWidth - bounds.width)
+        guard abs(target - scroll) > 0.1 else { return }
+        scroll += (target - scroll) * CGFloat(1 - exp(-dt * 12))
+        needsDisplay = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard line.length > 0, let ctx = NSGraphicsContext.current?.cgContext else { return }
+        ctx.beginTransparencyLayer(auxiliaryInfo: nil)
+        line.draw(at: NSPoint(x: -scroll, y: (bounds.height - line.size().height) / 2))
+        if scroll > 0.5 {
+            ctx.setBlendMode(.destinationIn)
+            let fade = CGGradient(colorsSpace: CGColorSpaceCreateDeviceGray(),
+                                  colors: [CGColor(gray: 0, alpha: 0), CGColor(gray: 0, alpha: 1)] as CFArray,
+                                  locations: [0, 1])!
+            ctx.drawLinearGradient(fade, start: .zero, end: CGPoint(x: min(24, scroll), y: 0),
+                                   options: [.drawsAfterEndLocation])
+        }
+        ctx.endTransparencyLayer()
+    }
+}
+
 /// Small black capsule just above the Dock, shown only while Fn is held.
 /// Opens outward from the centre (left and right, with a slight spring)
-/// and closes back into the centre on release.
+/// and closes back into the centre on release. Once words arrive it widens
+/// to show them beside the voice bars.
 final class OverlayPanel {
     private var panel: NSPanel?
     private let pill = NSView()
     private let waveform = WaveformView()
+    private let textView = LiveTextView()
 
     private let pillSize = NSSize(width: 64, height: 24)
     private let waveSize = NSSize(width: 38, height: 14)
-    private let overshootRoom: CGFloat = 8          // window slack for the spring
+    private let overshootRoom: CGFloat = 16         // window slack for the spring
+    private let maxTextWidth: CGFloat = 230
+    private let textGap: CGFloat = 9
+
+    /// Extra width currently given to the live text, eased toward its target.
+    private var textRoom: CGFloat = 0
 
     // Open/close animation state. progress: 0 = closed dot, 1 = full pill.
     private var progress: CGFloat = 0
@@ -108,6 +176,8 @@ final class OverlayPanel {
         waveform.reset()
         if !panel.isVisible {
             progress = 0
+            textRoom = 0
+            textView.reset()
             panel.setFrame(windowFrame(), display: false)
             apply()
             panel.orderFrontRegardless()
@@ -117,6 +187,10 @@ final class OverlayPanel {
 
     func pushLevel(_ level: CGFloat) {
         waveform.push(level)
+    }
+
+    func setText(confirmed: [String], latest: [String]) {
+        textView.set(confirmed: confirmed, latest: latest)
     }
 
     func hide() {
@@ -153,8 +227,17 @@ final class OverlayPanel {
 
     private func tick() {
         let now = CACurrentMediaTime()
-        waveform.tick(dt: (now - lastTick) / slowdown)
+        let dt = (now - lastTick) / slowdown
+        waveform.tick(dt: dt)
+        textView.tick(dt: dt)
         lastTick = now
+
+        // Widen for new words; never shrink mid-sentence if a guess gets shorter.
+        let wanted = textView.textWidth > 0 ? min(maxTextWidth, textView.textWidth) + textGap : 0
+        if wanted - textRoom > 0.25 {
+            textRoom += (wanted - textRoom) * CGFloat(1 - exp(-dt * 11))
+            apply()
+        }
 
         if animFrom != animTo {
             let t = min(1, (now - animStart) / max(animDuration, 0.001))
@@ -180,14 +263,20 @@ final class OverlayPanel {
     private func apply() {
         guard let panel else { return }
         let bounds = panel.contentView?.bounds ?? .zero
-        let width = pillSize.height + (pillSize.width - pillSize.height) * progress
+        let full = pillSize.width + textRoom
+        let width = pillSize.height + (full - pillSize.height) * progress
         pill.frame = NSRect(x: (bounds.width - width) / 2, y: 0,
                             width: width, height: pillSize.height)
-        waveform.frame = NSRect(x: (width - waveSize.width) / 2,
+        // Bars and text are laid out as one group centred in the capsule.
+        let left = (width - waveSize.width - textRoom) / 2
+        waveform.frame = NSRect(x: left,
                                 y: (pillSize.height - waveSize.height) / 2,
                                 width: waveSize.width, height: waveSize.height)
         pill.alphaValue = min(1, max(0, progress * 2.5))
         waveform.alphaValue = min(1, max(0, (progress - 0.35) / 0.5))
+        textView.frame = NSRect(x: left + waveSize.width + textGap, y: 0,
+                                width: max(0, textRoom - textGap), height: pillSize.height)
+        textView.alphaValue = waveform.alphaValue
         panel.invalidateShadow()
     }
 
@@ -226,16 +315,18 @@ final class OverlayPanel {
         pill.layer?.masksToBounds = true    // capsule edges reveal the bars as it opens
 
         pill.addSubview(waveform)
+        textView.clipsToBounds = true       // scrolled-out words must not cover the bars
+        pill.addSubview(textView)
         content.addSubview(pill)
         panel.contentView = content
 
         self.panel = panel
     }
 
-    /// Window: full pill width plus spring slack, bottom-centre above the Dock.
+    /// Window: widest pill plus spring slack, bottom-centre above the Dock.
     private func windowFrame() -> NSRect {
         let screen = NSScreen.main?.visibleFrame ?? .zero
-        let width = pillSize.width + overshootRoom * 2
+        let width = pillSize.width + textGap + maxTextWidth + overshootRoom * 2
         return NSRect(x: screen.midX - width / 2,
                       y: screen.minY + 14,
                       width: width,

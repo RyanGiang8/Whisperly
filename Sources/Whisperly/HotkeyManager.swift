@@ -9,6 +9,7 @@ final class HotkeyManager {
     private var globalMonitor: Any?
     private var localMonitor: Any?
     private var fnDown = false
+    private var watchdog: Timer?
 
     private static let fnKeyCode: UInt16 = 63
 
@@ -29,10 +30,38 @@ final class HotkeyManager {
         if isDown && !fnDown {
             fnDown = true
             onPress?()
-        } else if !isDown && fnDown {
-            fnDown = false
-            onRelease?()
+            startWatchdog()
+        } else if !isDown {
+            release()
         }
+    }
+
+    private func release() {
+        guard fnDown else { return }
+        fnDown = false
+        watchdog?.invalidate()
+        watchdog = nil
+        onRelease?()
+    }
+
+    /// macOS can swallow the key-up event (in password fields, for example),
+    /// which would leave the mic on. So while Fn is held, also check the key
+    /// itself. Only trusted once it has actually reported Fn as down.
+    private func startWatchdog() {
+        var seenDown = false
+        var misses = 0
+        watchdog?.invalidate()
+        let t = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in
+            if CGEventSource.flagsState(.hidSystemState).contains(.maskSecondaryFn) {
+                seenDown = true
+                misses = 0
+            } else if seenDown {
+                misses += 1
+                if misses >= 3 { self?.release() }
+            }
+        }
+        RunLoop.main.add(t, forMode: .common)
+        watchdog = t
     }
 
     func stop() {
