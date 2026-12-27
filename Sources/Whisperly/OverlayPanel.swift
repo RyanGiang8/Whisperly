@@ -83,6 +83,7 @@ final class OverlayPanel {
     private let pill = NSView()
     private let waveform = WaveformView()
     private let preview = GlassPreview()
+    private var notices = 0
 
     private let pillSize = NSSize(width: 64, height: 24)
     private let waveSize = NSSize(width: 38, height: 14)
@@ -107,6 +108,7 @@ final class OverlayPanel {
     func showRecording() {
         if panel == nil { build() }
         guard let panel else { return }
+        notices += 1
         waveform.reset()
         if !panel.isVisible {
             progress = 0
@@ -131,6 +133,22 @@ final class OverlayPanel {
         guard let panel, panel.isVisible else { return }
         preview.dismiss(instantly: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
         startAnimation(to: 0, duration: 0.24, opening: false)
+    }
+
+    /// A short message in the glass, without the pill. It clears itself.
+    func notice(_ text: String) {
+        if panel == nil { build() }
+        guard let panel, animTo == 0 else { return }
+        notices += 1
+        let mine = notices
+        panel.setFrame(windowFrame(), display: false)
+        preview.begin(above: panel.frame, on: NSScreen.main?.visibleFrame ?? .zero)
+        preview.show(text.split(separator: " ").map(String.init))
+        startTimer()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
+            guard let self, self.notices == mine else { return }
+            self.preview.dismiss(instantly: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
+        }
     }
 
     // MARK: - Animation

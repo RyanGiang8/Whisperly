@@ -24,12 +24,12 @@ Whisperly is a small menu bar app that turns your voice into text in any app: em
 - **Push-to-talk on the Fn (🌐) key.** Hold to talk, release to finish. Works in any app.
 - **Fully on-device.** Transcription runs locally with Whisper via WhisperKit. No cloud, no API keys, works offline after the first model download.
 - **Live preview.** Your words appear above the pill as you say them, in a capsule of clear glass that bends what's behind it and darkens itself over white pages.
-- **Lands all at once.** Let go and the finished, tidied text is placed at your cursor. Prefer it typed as you talk? Turn on Type While Speaking.
+- **Types as you speak.** Words go in at your cursor while you talk. Let go and the rest lands right away, then gets tidied. Where typing along isn't possible, the finished text is pasted when you let go. Prefer it all at once everywhere? Turn off Type While Speaking.
 - **Tidies up as it goes.** Drops "um", "uh" and stutters, then adds paragraphs, bullets and numbered steps when you let go.
 - **Lays out emails.** A greeting, body and sign-off each get their own space, and back-to-back dictations are spaced properly. Long run-on sentences are split, and points you list out loud become bullets.
 - **Spoken commands.** Say "new line", "new paragraph", "bullet point" or "scratch that".
 - **A small floating pill.** A compact black capsule opens from the center, shows live voice bars, and closes the moment you let go.
-- **Careful with your cursor.** Switch apps or click mid-sentence and it stops typing, then leaves the full text on your clipboard.
+- **Careful with your cursor.** Switch apps or click mid-sentence and it stops typing, then leaves the full text on your clipboard and tells you so. If a paste doesn't reach a text box, the text is kept there too.
 - **Lives in the menu bar.** No Dock icon or windows. The menu shows status, your last 10 transcripts (click to copy), and settings.
 - **Learns your names.** Fix a name after dictating and it remembers the spelling. You can also add people, places and brands under Names & Words. The list stays on your Mac.
 - **Choose your model.** Switch between Whisper `tiny.en`, `base.en` and `small.en` (default) depending on speed versus accuracy.
@@ -53,7 +53,7 @@ Fn up ───▶ last words ─▶ paragraphs, lists, email layout ─▶ text
 3. **Transcription:** [WhisperKit](https://github.com/argmaxinc/WhisperKit) runs a Core ML build of Whisper on the CPU and GPU. Models download once from Hugging Face (`argmaxinc/whisperkit-coreml`) into `~/Documents/huggingface/`.
 4. **Live words:** the preview uses the speech engine built into macOS, set to on-device only, because it keeps up word by word. The text you get always comes from Whisper, which is more accurate. Without that permission, Whisper feeds the preview too, a little slower.
 5. **Tidying:** plain rules, no AI, so it's instant and never adds words you didn't say.
-6. **Placing the text:** it's pasted in one go and your clipboard is put back after. With Type While Speaking on, words are sent as keystrokes once two Whisper passes agree on them.
+6. **Placing the text:** words are sent as keystrokes once two Whisper passes agree on them, and corrected in place after you let go. Where that isn't possible, or with Type While Speaking off, the text is pasted in one go. Your clipboard is put back once the app has taken the text.
 7. **Glass:** the preview bends the live background around its rim using the window server's backdrop layer, looked up by name. If a macOS version doesn't have it, a standard blur is used.
 
 A note on performance: Whisperly runs the model on the GPU and CPU rather than the Neural Engine. On recent macOS versions the Neural Engine recompiles the model on every launch and first use, which can take a minute or more. This way it loads in seconds and transcribes a sentence in a second or two.
@@ -134,7 +134,7 @@ echo "Your Certificate Name" > .signing-identity
 | Dictate | Hold <kbd>Fn</kbd>, speak, release |
 | Break up text | Say "new line", "new paragraph" or "bullet point" |
 | Undo the last sentence | Say "scratch that" |
-| Type as you talk instead | Menu bar icon → tick Type While Speaking |
+| Paste it all at the end instead | Menu bar icon → untick Type While Speaking |
 | Keep every word as spoken | Menu bar icon → untick Tidy Up Text |
 | Copy a recent transcript | Menu bar icon → click an item under "Recent" |
 | Teach it a name | Menu bar icon → Names & Words, or just fix it after dictating |

@@ -24,11 +24,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let speech = SpeechPreview()
     private var gaps: [(from: Int, to: Int)] = []   // real pauses you've since talked past
     private var rough: [String] = []    // its latest guess, tidied
+    private var typingAlong = false     // this dictation is being typed as you speak
     private var quickWords = false      // the preview is getting words from macOS
 
     private var history: [String] = []
     private var modelReady = false
     private var busy = false
+    private var pressedEarly = false    // Fn went down before the last text had landed
     private var learned: String?
     private var wordsWindow: NSWindow?
 
@@ -50,9 +52,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var restarted = 0           // sample where a pass was last started over
     private var ending: (upTo: Int, names: [String], text: String)?
 
-    /// Menu toggle. Off = the finished text lands all at once on release.
+    /// Menu toggle. Off = the finished text lands all at once on release, which
+    /// is also what happens where typing along isn't possible.
     private var typesLive: Bool {
-        get { UserDefaults.standard.object(forKey: "typeWhileSpeaking") as? Bool ?? false }
+        get { UserDefaults.standard.object(forKey: "typeWhileSpeaking") as? Bool ?? true }
         set { UserDefaults.standard.set(newValue, forKey: "typeWhileSpeaking") }
     }
 
@@ -163,7 +166,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: - Dictation flow
 
     private func startDictation() {
-        guard modelReady, !busy, !recorder.isRecording else { return }
+        guard modelReady, !recorder.isRecording else { return }
+        guard !busy else { pressedEarly = true; return }
         do {
             (loudest, lastVoice, passEnd, restarted, ending, gaps) = (0, 0, 0, 0, nil, [])
             (quickWords, rough) = (false, [])
@@ -241,7 +245,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         liveOffset = 0
         names = []
         typer.begin()
-        let typing = typesLive && AXIsProcessTrusted()
+        let typing = typesLive && AXIsProcessTrusted() && typer.canTypeLive
+        typingAlong = typing
         let tidying = tidiesText
 
         liveTask = Task {
@@ -306,6 +311,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func finishDictation() {
+        pressedEarly = false
         guard recorder.isRecording else { return }
         let samples = recorder.stop()
         speech.stop()
@@ -328,38 +334,62 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         busy = true
         setStatus("Transcribing…")
+        // Typing along: put in the last few words right away. The final pass
+        // then only has to correct them.
+        var complete = false
+        let words = quickWords ? live.improving(rough) : live.latest
+        if typingAlong, !words.isEmpty, !Paster.isKeyHeld {
+            complete = typer.add(words)
+        }
         Task {
             defer {
                 self.typer.end()
                 self.busy = false
+                if self.pressedEarly {      // still holding Fn: start listening now
+                    self.pressedEarly = false
+                    self.startDictation()
+                }
             }
-            do {
-                await self.liveTask?.value     // the model runs one pass at a time
-                let ending: String
-                if let last = self.ending, !last.text.isEmpty, self.heardAll(upTo: last.upTo, names: last.names) {
-                    ending = last.text
-                } else {
-                    let rest = Array(samples.dropFirst(self.liveOffset))
-                    let transcriber = self.transcriber
-                    let names = self.names
+            if complete { complete = await self.typer.arrived() }
+            await self.liveTask?.value     // the model runs one pass at a time
+            // What you saw in the glass, in case the last read goes wrong.
+            let seen = self.quickWords ? self.live.improving(self.rough) : self.live.latest
+            var ending: String?, problem: Error?
+            if let last = self.ending, !last.text.isEmpty, self.heardAll(upTo: last.upTo, names: last.names) {
+                ending = last.text
+            } else {
+                let rest = Array(samples.dropFirst(self.liveOffset))
+                let transcriber = self.transcriber
+                let names = self.names
+                let stop = Transcriber.Stop()
+                do {
                     ending = try await Self.withTimeout(seconds: 45) {
-                        try await transcriber.transcribe(samples: rest, names: names)
+                        try await transcriber.transcribe(samples: rest, names: names, stop: stop)
                     }
+                } catch {
+                    stop.set()
+                    problem = error
                 }
-                var text = Vocabulary.shared.fix(self.live.finished(with: ending))
-                if self.tidiesText {
-                    text = self.typer.allowsLineBreaks ? TextTidier.tidy(text) : TextTidier.clean(text)
-                }
-                await self.deliver(text)
-            } catch {
-                self.setStatus("Transcribe failed: \(error.localizedDescription)", symbol: "xmark.circle")
             }
+            var whole = ending.map { self.live.finished(with: $0) } ?? ""
+            if seen.count > 3, whole.split(separator: " ").count * 2 < seen.count {
+                whole = seen.joined(separator: " ")
+            }
+            if whole.isEmpty, let problem {
+                self.setStatus("Transcribe failed: \(problem.localizedDescription)", symbol: "xmark.circle")
+                return
+            }
+            var text = Vocabulary.shared.fix(whole)
+            if self.tidiesText {
+                text = self.typer.allowsLineBreaks ? TextTidier.tidy(text) : TextTidier.clean(text)
+            }
+            await self.deliver(text, complete: complete)
         }
     }
 
     /// Put the final text at the cursor, finishing or correcting whatever
-    /// was typed live.
-    private func deliver(_ text: String) async {
+    /// was typed live. `complete` means all your words are already there.
+    private func deliver(_ text: String, complete: Bool) async {
         let ready = "Ready — hold Fn to dictate"
         guard !text.isEmpty || !typer.typed.isEmpty else {
             setStatus(ready)
@@ -374,17 +404,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             setStatus("Copied — press ⌘V (grant Accessibility for auto-paste)",
                       symbol: "exclamationmark.triangle")
             _ = HotkeyManager.ensureAccessibilityPermission()
-        } else if typer.typed.isEmpty, !typer.isOnTarget {
-            Paster.paste(text)
-            setStatus(ready)
-        } else if await typer.finish(with: text) {
+        } else if await land(text) || (complete && !typer.typed.isEmpty) {
+            // If you've already moved on, what was typed stays as it is.
             setStatus(ready)
         } else {
-            // You clicked or switched apps mid-sentence, so fixing the typed
-            // text isn't safe. Hand over the full version instead.
+            // It couldn't go in safely, or no app took it: keep it on the
+            // clipboard and say so, so it's never lost.
             Paster.copyOnly(text)
-            setStatus("Full text copied — press ⌘V", symbol: "doc.on.clipboard")
+            setStatus("Copied — press ⌘V to paste", symbol: "doc.on.clipboard")
+            overlay.notice("Copied. Press ⌘V to paste.")
         }
+    }
+
+    /// Returns false if the text didn't reach a text box.
+    private func land(_ text: String) async -> Bool {
+        guard await Paster.handsOff() else { return false }
+        if typer.typed.isEmpty, !typer.isOnTarget {
+            // You've moved to another app: only paste if it's ready for text.
+            guard typer.isInTextBox else { return false }
+            return await Paster.paste(text)
+        }
+        return await typer.finish(with: text)
     }
 
     /// Gives up waiting after `seconds` so the overlay can never hang forever.

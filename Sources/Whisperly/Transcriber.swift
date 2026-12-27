@@ -60,8 +60,8 @@ actor Transcriber {
         func set() { lock.lock(); on = true; lock.unlock() }
     }
 
-    func transcribe(samples: [Float], names: [String] = []) async throws -> String {
-        try await pieces(samples: samples, live: false, names: names).flatMap(\.words).joined(separator: " ")
+    func transcribe(samples: [Float], names: [String] = [], stop: Stop? = nil) async throws -> String {
+        try await pieces(samples: samples, live: false, names: names, stop: stop).flatMap(\.words).joined(separator: " ")
     }
 
     /// `live` passes run many times a second apart, so they skip Whisper's

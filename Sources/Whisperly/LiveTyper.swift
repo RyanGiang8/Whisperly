@@ -201,6 +201,23 @@ final class LiveTyper {
         NSWorkspace.shared.frontmostApplication?.processIdentifier == targetApp
     }
 
+    /// Is there a text box waiting for typing, in whichever app is in front?
+    var isInTextBox: Bool { Self.focusedField().map(Self.takesText) ?? false }
+
+    /// Can words be typed here as they're spoken? Many apps don't say what's
+    /// focused; those are fine to type in. Only a clear no rules it out.
+    var canTypeLive: Bool { field.map(Self.takesText) ?? true }
+
+    private static func takesText(_ field: AXUIElement) -> Bool {
+        func read(_ name: String) -> String? {
+            var value: CFTypeRef?
+            AXUIElementCopyAttributeValue(field, name as CFString, &value)
+            return value as? String
+        }
+        return [kAXTextFieldRole, kAXTextAreaRole, kAXComboBoxRole].contains(read(kAXRoleAttribute))
+            && read(kAXSubroleAttribute) != kAXSecureTextFieldSubrole
+    }
+
     /// Make the text at the cursor read `text`, touching as little as
     /// possible. Returns false if it couldn't be done safely.
     @discardableResult
@@ -215,6 +232,26 @@ final class LiveTyper {
         typed = text
         Self.queue.async { Self.send(deletions: deletions, insert: addition) }
         return true
+    }
+
+    /// Types whatever comes after the words already there and changes nothing
+    /// else, so a long message never disappears while an early word is fixed.
+    func add(_ words: [String]) -> Bool {
+        guard !typed.isEmpty else { return update(to: words.joined(separator: " ")) }
+        guard isOnTarget, canRevise else { return false }
+        let rest = words.dropFirst(typed.split(separator: " ").count)
+        guard !rest.isEmpty else { return true }
+        let addition = " " + rest.joined(separator: " ")
+        typed += addition
+        Self.queue.async { Self.send(deletions: 0, insert: addition) }
+        return true
+    }
+
+    /// Waits for the typing to go out. False if you were switching apps, since
+    /// some of it may have missed.
+    func arrived() async -> Bool {
+        await withCheckedContinuation { done in Self.queue.async { done.resume() } }
+        return isOnTarget && !Paster.isKeyHeld
     }
 
     /// The last step: swap what was typed live for the finished text. Checks
@@ -252,15 +289,23 @@ final class LiveTyper {
         // it; otherwise delete backwards.
         let selected = verified && !old.isEmpty && !addition.isEmpty && selectTail(old)
         let deletions = selected ? 0 : old.count
-        if !breaks, !current.isEmpty {
+        // A small fix is quicker typed. A long one is swapped in one go, so the
+        // message never leaves the screen. Terminals can't select with keys.
+        let small = max(old.count, addition.count) < 40 || !allowsLineBreaks
+        if !current.isEmpty, addition.isEmpty || (!breaks && small) {
             Self.queue.async { Self.send(deletions: deletions, insert: addition) }
             return true
         }
         await withCheckedContinuation { done in
-            Self.queue.async { Self.send(deletions: deletions, insert: ""); done.resume() }
+            Self.queue.async {
+                for _ in 0..<deletions { Self.press(123, flags: .maskShift, source: CGEventSource(stateID: .privateState)) }
+                done.resume()
+            }
         }
-        if !addition.isEmpty { Paster.paste(addition, restoreAfter: 0.6 + Double(deletions) * 0.003) }
-        return true
+        let landed = await Paster.paste(addition, restoreAfter: 0.6 + Double(deletions) * 0.003,
+                                        patience: 2 + Double(deletions) * 0.01)
+        if !landed { typed = "" }
+        return landed
     }
 
     /// Selects `tail`, the text just before the cursor. Puts the cursor back
@@ -304,11 +349,11 @@ final class LiveTyper {
         if !chunk.isEmpty { press(0, characters: chunk, source: source) }
     }
 
-    private nonisolated static func press(_ key: CGKeyCode, characters: [UInt16]? = nil,
+    private nonisolated static func press(_ key: CGKeyCode, characters: [UInt16]? = nil, flags: CGEventFlags = [],
                                           source: CGEventSource?) {
         for down in [true, false] {
             guard let event = CGEvent(keyboardEventSource: source, virtualKey: key, keyDown: down) else { continue }
-            event.flags = []
+            event.flags = flags
             event.setIntegerValueField(.eventSourceUserData, value: tag)
             if let characters {
                 event.keyboardSetUnicodeString(stringLength: characters.count, unicodeString: characters)

@@ -252,9 +252,14 @@ final class GlassPreview {
         let target = min(room, max(36, ceil(full) + Self.padding * 2))
         if width == 0 { width = target }
         // Critically damped spring: quick, no bounce, always continuous.
-        let pull: CGFloat = 17
-        speed += (pull * pull * (target - width) - 2 * pull * speed) * CGFloat(dt)
-        width += speed * CGFloat(dt)
+        // Taken in small steps: on a busy Mac one long step overshoots, and the
+        // next ones swing wider and wider.
+        let pull: CGFloat = 17, steps = max(1, ceil(dt * 120)), step = CGFloat(dt / steps)
+        for _ in 0..<Int(steps) {
+            speed += (pull * pull * (target - width) - 2 * pull * speed) * step
+            width += speed * step
+        }
+        width = min(room, max(24, width))
         scroll += (max(0, full + Self.padding * 2 - room) - scroll) * CGFloat(1 - exp(-dt * 12))
 
         CATransaction.begin()
